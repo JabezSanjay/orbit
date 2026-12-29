@@ -60,11 +60,29 @@ func NewClient(id, userID string, perms *auth.ChannelPermissions, conn *websocke
 	}
 }
 
+// closeGracefully cancels the client's context and sends a close frame,
+// waiting for the peer's reply.
+func (c *Client) closeGracefully(code websocket.StatusCode, reason string) error {
+	err := c.Conn.Close(code, reason)
+	c.cancelFunc()
+	return err
+}
+
+// forceClose cancels the client's context and drops the connection without
+// waiting for the close handshake.
+func (c *Client) forceClose() {
+	c.cancelFunc()
+	_ = c.Conn.CloseNow()
+}
+
 // ReadPump handles messages arriving from the WebSocket connection.
 func (c *Client) ReadPump() {
 	defer func() {
 		c.cancelFunc()
-		c.Gateway.Unregister <- c
+		select {
+		case c.Gateway.Unregister <- c:
+		case <-c.Gateway.done:
+		}
 		c.Router.HandleDisconnect(context.Background(), c)
 		c.Conn.CloseRead(context.Background())
 	}()
@@ -110,7 +128,7 @@ func (c *Client) WritePump() {
 				c.Conn.Close(websocket.StatusNormalClosure, "")
 				return
 			}
-			
+
 			ctx, cancel := context.WithTimeout(c.ctx, writeWait)
 			err := wsjson.Write(ctx, c.Conn, message)
 			cancel()
@@ -143,8 +161,7 @@ func (c *Client) SendJSON(env core.Envelope) {
 		drops := c.dropCount.Add(1)
 		if c.slowThreshold > 0 && int(drops) >= c.slowThreshold {
 			log.Printf("Slow consumer: disconnecting client %s (%d consecutive drops)", c.UserID, drops)
-			c.Conn.Close(websocket.StatusPolicyViolation, "slow consumer")
-			c.cancelFunc()
+			_ = c.closeGracefully(websocket.StatusPolicyViolation, "slow consumer")
 		}
 	}
 }
